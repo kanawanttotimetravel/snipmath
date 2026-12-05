@@ -4314,6 +4314,7 @@ dependencies = [
  "tokio",
  "uuid",
  "xcap",
+ "zbus",
  "zip",
 ]
 

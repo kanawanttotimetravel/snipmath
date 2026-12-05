@@ -3,6 +3,8 @@ mod config;
 mod engine;
 mod hardware;
 mod installer;
+#[cfg(target_os = "linux")]
+mod ipc;
 mod ocr;
 mod onnx_ocr;
 
@@ -12,22 +14,257 @@ use config::{
     load_history, load_settings, save_history, save_settings, AppSettings, HistoryItem,
 };
 use engine::{EngineManager, EngineStatus};
-use hardware::{all_model_presets, detect_hardware_profile, model_preset, HardwareProfile, ModelPreset};
+use hardware::{
+    all_model_presets, detect_hardware_profile, model_preset, HardwareProfile, ModelPreset,
+};
 use installer::{install_runtime, remove_runtime, runtime_info, RuntimeInstallInfo};
 use ocr::run_ocr_request;
 use serde::Serialize;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, Manager, RunEvent, State, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::Mutex as TokioMutex;
 
 struct InstallerCancel(Arc<AtomicBool>);
 struct PendingOverlayState(TokioMutex<Option<RegionOverlayPayload>>);
+struct OverlayRestoreMain(AtomicBool);
 struct PendingHudState(TokioMutex<Option<HudNotificationPayload>>);
+#[cfg(target_os = "linux")]
+struct NotificationReplaceId(AtomicU32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturePhase {
+    Capturing,
+    Processing,
+}
+
+struct ActiveCapture {
+    generation: u64,
+    phase: CapturePhase,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+struct CaptureSessionInner {
+    next_generation: u64,
+    active: Option<ActiveCapture>,
+}
+
+struct CaptureSessionState {
+    inner: std::sync::Mutex<CaptureSessionInner>,
+}
+
+impl CaptureSessionState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: std::sync::Mutex::new(CaptureSessionInner {
+                next_generation: 0,
+                active: None,
+            }),
+        })
+    }
+
+    /// Starts a new capture generation.
+    /// - If a previous capture is still in `Capturing`, immediately cancels it and preempts with a new generation.
+    /// - If OCR is actively running (`Processing`), returns `None` to avoid overlapping inference.
+    fn begin_capture(self: &Arc<Self>) -> Option<CaptureLease> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = guard.active.as_ref() {
+            if cur.phase == CapturePhase::Processing {
+                return None;
+            }
+            let _ = cur.cancel_tx.send(true);
+        }
+
+        guard.next_generation = guard.next_generation.saturating_add(1);
+        let generation = guard.next_generation;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        guard.active = Some(ActiveCapture {
+            generation,
+            phase: CapturePhase::Capturing,
+            cancel_tx,
+        });
+
+        Some(CaptureLease {
+            state: Arc::clone(self),
+            generation,
+            cancel_rx,
+            released: false,
+        })
+    }
+
+    #[cfg(test)]
+    fn active_snapshot(&self) -> Option<(u64, CapturePhase)> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.active.as_ref().map(|a| (a.generation, a.phase))
+    }
+}
+
+struct CaptureLease {
+    state: Arc<CaptureSessionState>,
+    generation: u64,
+    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    released: bool,
+}
+
+impl CaptureLease {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.borrow()
+    }
+
+    #[allow(dead_code)]
+    fn cancel_rx_mut(&mut self) -> &mut tokio::sync::watch::Receiver<bool> {
+        &mut self.cancel_rx
+    }
+
+    fn is_current(&self) -> bool {
+        let guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .active
+            .as_ref()
+            .map(|a| a.generation == self.generation)
+            .unwrap_or(false)
+    }
+
+    #[allow(dead_code)]
+    fn enter_processing(&self) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = guard.active.as_mut() {
+            if cur.generation == self.generation {
+                cur.phase = CapturePhase::Processing;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Releases this generation's active slot if (and only if) it is still the active generation.
+    /// Returns `true` if this lease owned the active slot and cleared it.
+    fn release(mut self) -> bool {
+        self.release_inner()
+    }
+
+    fn release_inner(&mut self) -> bool {
+        if self.released {
+            return false;
+        }
+        self.released = true;
+        let mut guard = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_owner = guard
+            .active
+            .as_ref()
+            .map(|a| a.generation == self.generation)
+            .unwrap_or(false);
+        if is_owner {
+            guard.active = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for CaptureLease {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnipStatePayload {
+    pub phase: String,
+    pub generation: u64,
+}
+
+fn emit_snip_state(app: &AppHandle, phase: &str, generation: u64) {
+    let _ = app.emit(
+        "snip-state-changed",
+        SnipStatePayload {
+            phase: phase.to_string(),
+            generation,
+        },
+    );
+}
+
+struct SnipSessionGuard {
+    app: AppHandle,
+    lease: Option<CaptureLease>,
+}
+
+impl SnipSessionGuard {
+    fn new(app: &AppHandle, lease: CaptureLease) -> Self {
+        let gen = lease.generation();
+        emit_snip_state(app, "capturing", gen);
+        Self {
+            app: app.clone(),
+            lease: Some(lease),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.lease.as_ref().map(|l| l.is_cancelled()).unwrap_or(true)
+    }
+
+    fn is_current(&self) -> bool {
+        self.lease.as_ref().map(|l| l.is_current()).unwrap_or(false)
+    }
+
+    #[allow(dead_code)]
+    fn cancel_rx_mut(&mut self) -> &mut tokio::sync::watch::Receiver<bool> {
+        self.lease
+            .as_mut()
+            .expect("SnipSessionGuard lease present during active session")
+            .cancel_rx_mut()
+    }
+
+    #[allow(dead_code)]
+    fn enter_processing(&self) -> bool {
+        let Some(lease) = self.lease.as_ref() else {
+            return false;
+        };
+        if lease.enter_processing() {
+            emit_snip_state(&self.app, "processing", lease.generation());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for SnipSessionGuard {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            let gen = lease.generation();
+            if lease.release() {
+                emit_snip_state(&self.app, "idle", gen);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlatformInfo {
+    pub os: String,
+    pub display_server: String,
+    pub is_wayland: bool,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HudNotificationPayload {
@@ -49,6 +286,54 @@ pub struct SnipResultPayload {
 pub struct RegionOverlayPayload {
     pub snapshot: capture::ScreenSnapshot,
     pub mode: Option<String>,
+}
+
+fn is_wayland_linux() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        capture::is_wayland()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn current_platform_info() -> PlatformInfo {
+    #[cfg(target_os = "linux")]
+    {
+        let wayland = capture::is_wayland();
+        PlatformInfo {
+            os: "linux".to_string(),
+            display_server: if wayland {
+                "wayland".to_string()
+            } else {
+                "x11".to_string()
+            },
+            is_wayland: wayland,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        PlatformInfo {
+            os: std::env::consts::OS.to_string(),
+            display_server: "native".to_string(),
+            is_wayland: false,
+        }
+    }
+}
+
+fn show_and_focus_main(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+async fn get_platform_info() -> Result<PlatformInfo, String> {
+    Ok(current_platform_info())
 }
 
 #[tauri::command]
@@ -102,12 +387,18 @@ async fn update_settings(
 
 #[tauri::command]
 async fn pause_global_shortcuts(app: AppHandle) -> Result<(), String> {
+    if is_wayland_linux() {
+        return Ok(());
+    }
     let _ = app.global_shortcut().unregister_all();
     Ok(())
 }
 
 #[tauri::command]
 async fn resume_global_shortcuts(app: AppHandle) -> Result<(), String> {
+    if is_wayland_linux() {
+        return Ok(());
+    }
     let settings = load_settings(&app);
     register_all_shortcuts(&app, &settings)
 }
@@ -150,10 +441,15 @@ async fn get_pending_overlay(
 async fn close_overlay(
     app: AppHandle,
     pending: State<'_, PendingOverlayState>,
+    restore_main: State<'_, OverlayRestoreMain>,
+    cancelled: Option<bool>,
 ) -> Result<(), String> {
     *pending.0.lock().await = None;
     if let Some(win) = app.get_webview_window("overlay") {
         let _ = win.close();
+    }
+    if cancelled.unwrap_or(true) && restore_main.0.swap(false, Ordering::AcqRel) {
+        show_and_focus_main(&app);
     }
     Ok(())
 }
@@ -322,8 +618,24 @@ async fn crop_and_ocr(
     height: u32,
     mode: Option<String>,
 ) -> Result<SnipResultPayload, String> {
-    let bytes = capture::crop_snapshot_b64(&snapshot_b64, x, y, width, height)?;
-    process_ocr_bytes(&app, &engine, &bytes, mode).await
+    let should_restore = app
+        .state::<OverlayRestoreMain>()
+        .0
+        .swap(false, Ordering::AcqRel);
+    let bytes = match capture::crop_snapshot_b64(&snapshot_b64, x, y, width, height) {
+        Ok(b) => b,
+        Err(err) => {
+            if should_restore {
+                show_and_focus_main(&app);
+            }
+            return Err(err);
+        }
+    };
+    let result = process_ocr_bytes(&app, &engine, &bytes, mode).await;
+    if should_restore && (result.is_err() || !load_settings(&app).focus_on_snip) {
+        show_and_focus_main(&app);
+    }
+    result
 }
 
 #[tauri::command]
@@ -433,15 +745,75 @@ async fn process_ocr_bytes(
     }
 
     if settings.focus_on_snip {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.show();
-            let _ = win.set_focus();
-        }
+        show_and_focus_main(app);
     }
     Ok(payload)
 }
 
+#[cfg(target_os = "linux")]
+async fn show_wayland_notification(app: &AppHandle, payload: &HudNotificationPayload) {
+    let conn = match zbus::Connection::session().await {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("[snipmath] Desktop notification unavailable: {err}");
+            return;
+        }
+    };
+
+    let replace_state = app.state::<NotificationReplaceId>();
+    let replaces_id = replace_state.0.load(Ordering::Relaxed);
+
+    let summary = if payload.elapsed_ms > 0 {
+        format!("SnipMath — {} ({}ms)", payload.title, payload.elapsed_ms)
+    } else {
+        format!("SnipMath — {}", payload.title)
+    };
+
+    let actions: Vec<&str> = Vec::new();
+    let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+    let urgency: u8 = if payload.is_error { 2 } else { 1 };
+    hints.insert("urgency", zbus::zvariant::Value::from(urgency));
+    hints.insert("transient", zbus::zvariant::Value::from(true));
+
+    let timeout_ms: i32 = if payload.is_error { 4500 } else { 3000 };
+
+    match conn
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "SnipMath",
+                replaces_id,
+                "snipmath",
+                summary.as_str(),
+                payload.detail.as_str(),
+                actions,
+                hints,
+                timeout_ms,
+            ),
+        )
+        .await
+    {
+        Ok(reply) => {
+            if let Ok(new_id) = reply.body().deserialize::<u32>() {
+                replace_state.0.store(new_id, Ordering::Relaxed);
+            }
+        }
+        Err(err) => {
+            eprintln!("[snipmath] Desktop notification failed: {err}");
+        }
+    }
+}
+
 async fn show_floating_hud(app: &AppHandle, payload: HudNotificationPayload) {
+    #[cfg(target_os = "linux")]
+    if capture::is_wayland() {
+        show_wayland_notification(app, &payload).await;
+        return;
+    }
+
     let pending = app.state::<PendingHudState>();
     *pending.0.lock().await = Some(payload.clone());
 
@@ -503,26 +875,99 @@ async fn perform_snip(
     engine: &EngineManager,
     mode: Option<String>,
 ) -> Result<Option<SnipResultPayload>, String> {
+    let capture_state = app.state::<Arc<CaptureSessionState>>();
+    let Some(lease) = capture_state.begin_capture() else {
+        return Ok(None);
+    };
+    let mut guard = SnipSessionGuard::new(app, lease);
+
     #[cfg(target_os = "macos")]
     {
-        if let Some(bytes) = capture::capture_interactive_macos().await? {
-            let res = process_ocr_bytes(app, engine, &bytes, mode).await?;
-            return Ok(Some(res));
+        let outcome = capture::capture_interactive_macos(guard.cancel_rx_mut()).await;
+        if guard.is_cancelled() || !guard.is_current() {
+            return Ok(None);
         }
-        return Ok(None);
+        match outcome? {
+            capture::CaptureOutcome::Captured(bytes) => {
+                if !guard.enter_processing() {
+                    return Ok(None);
+                }
+                let res = process_ocr_bytes(app, engine, &bytes, mode).await?;
+                return Ok(Some(res));
+            }
+            capture::CaptureOutcome::Cancelled => return Ok(None),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if capture::is_wayland() {
+        let outcome = capture::capture_interactive_wayland(Some(app), guard.cancel_rx_mut()).await;
+        if guard.is_cancelled() || !guard.is_current() {
+            return Ok(None);
+        }
+        match outcome? {
+            capture::CaptureOutcome::Captured(bytes) => {
+                if !guard.enter_processing() {
+                    return Ok(None);
+                }
+                let res = process_ocr_bytes(app, engine, &bytes, mode).await?;
+                return Ok(Some(res));
+            }
+            capture::CaptureOutcome::Cancelled => return Ok(None),
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        let snapshot = capture::capture_primary_screen_snapshot()?;
+        if guard.is_cancelled() || !guard.is_current() {
+            return Ok(None);
+        }
+
+        let was_main_visible = app
+            .get_webview_window("main")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+
+        if was_main_visible {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.hide();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            if guard.is_cancelled() || !guard.is_current() {
+                return Ok(None);
+            }
+        }
+
+        let snapshot_res = tokio::task::spawn_blocking(capture::capture_primary_screen_snapshot)
+            .await
+            .map_err(|e| format!("Screen capture task error: {e}"))
+            .and_then(|res| res);
+
+        if guard.is_cancelled() || !guard.is_current() {
+            return Ok(None);
+        }
+
+        let snapshot = match snapshot_res {
+            Ok(s) => s,
+            Err(err) => {
+                if was_main_visible {
+                    show_and_focus_main(app);
+                }
+                return Err(err);
+            }
+        };
+
         let pending = app.state::<PendingOverlayState>();
         *pending.0.lock().await = Some(RegionOverlayPayload { snapshot, mode });
+        app.state::<OverlayRestoreMain>()
+            .0
+            .store(was_main_visible, Ordering::Release);
 
         if let Some(existing) = app.get_webview_window("overlay") {
             let _ = existing.close();
         }
 
-        let overlay = WebviewWindowBuilder::new(
+        let overlay = match WebviewWindowBuilder::new(
             app,
             "overlay",
             WebviewUrl::App("index.html?overlay=1".into()),
@@ -534,10 +979,97 @@ async fn perform_snip(
         .skip_taskbar(true)
         .resizable(false)
         .build()
-        .map_err(|e| format!("Failed opening capture overlay: {e}"))?;
+        {
+            Ok(w) => w,
+            Err(e) => {
+                *pending.0.lock().await = None;
+                if app
+                    .state::<OverlayRestoreMain>()
+                    .0
+                    .swap(false, Ordering::AcqRel)
+                    && !guard.is_cancelled()
+                    && guard.is_current()
+                {
+                    show_and_focus_main(app);
+                }
+                return Err(format!("Failed opening capture overlay: {e}"));
+            }
+        };
 
         let _ = overlay.set_focus();
         Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_ipc_command(app: &AppHandle, cmd: ipc::IpcCommand) {
+    match cmd {
+        ipc::IpcCommand::Show => {
+            show_and_focus_main(app);
+        }
+        ipc::IpcCommand::Toggle => {
+            if let Some(win) = app.get_webview_window("main") {
+                if win.is_visible().unwrap_or(false) {
+                    let _ = win.hide();
+                } else {
+                    show_and_focus_main(app);
+                }
+            }
+        }
+        ipc::IpcCommand::Snip { mode } => {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let engine = handle.state::<Arc<EngineManager>>();
+                if let Err(err) = perform_snip(&handle, &engine, mode).await {
+                    let _ = handle.emit("snip-error", err.clone());
+                    let settings = load_settings(&handle);
+                    if settings.show_hud_toast {
+                        show_floating_hud(
+                            &handle,
+                            HudNotificationPayload {
+                                title: "Snip failed".to_string(),
+                                detail: err,
+                                elapsed_ms: 0,
+                                is_error: true,
+                                play_sound: settings.play_sound,
+                            },
+                        )
+                        .await;
+                    } else {
+                        show_and_focus_main(&handle);
+                    }
+                }
+            });
+        }
+        ipc::IpcCommand::Ocr { path } => {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let engine = handle.state::<Arc<EngineManager>>();
+                let res = match std::fs::read(&path) {
+                    Ok(bytes) => process_ocr_bytes(&handle, &engine, &bytes, None).await,
+                    Err(e) => Err(format!("Failed reading file {path}: {e}")),
+                };
+                if let Err(err) = res {
+                    let _ = handle.emit("snip-error", err.clone());
+                    let settings = load_settings(&handle);
+                    if settings.show_hud_toast {
+                        show_floating_hud(
+                            &handle,
+                            HudNotificationPayload {
+                                title: "OCR failed".to_string(),
+                                detail: err,
+                                elapsed_ms: 0,
+                                is_error: true,
+                                play_sound: settings.play_sound,
+                            },
+                        )
+                        .await;
+                    } else {
+                        show_and_focus_main(&handle);
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -558,10 +1090,7 @@ fn register_one_snip_shortcut(
                     let engine = handle.state::<Arc<EngineManager>>();
                     if let Err(err) = perform_snip(&handle, &engine, mode_owned).await {
                         let _ = handle.emit("snip-error", err);
-                        if let Some(win) = handle.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
+                        show_and_focus_main(&handle);
                     }
                 });
             }
@@ -570,6 +1099,10 @@ fn register_one_snip_shortcut(
 }
 
 fn register_all_shortcuts(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+    if is_wayland_linux() {
+        return Ok(());
+    }
+
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
 
@@ -586,8 +1119,7 @@ fn register_all_shortcuts(app: &AppHandle, settings: &AppSettings) -> Result<(),
                         if visible {
                             let _ = win.hide();
                         } else {
-                            let _ = win.show();
-                            let _ = win.set_focus();
+                            show_and_focus_main(app);
                         }
                     }
                 }
@@ -630,10 +1162,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 });
             }
             "show" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
+                show_and_focus_main(app);
             }
             "stop_engine" => {
                 let handle = app.clone();
@@ -659,20 +1188,85 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    let (linux_startup_cmd, linux_socket_path) = {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let action = match ipc::parse_cli_args(std::env::args_os().skip(1), &cwd) {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(2);
+            }
+        };
+        match action {
+            ipc::CliAction::Help => {
+                println!("{}", ipc::CLI_USAGE);
+                std::process::exit(0);
+            }
+            ipc::CliAction::Command(cmd) => {
+                if let Err(err) = ipc::validate_command(&cmd) {
+                    eprintln!("[snipmath] {err}");
+                    std::process::exit(1);
+                }
+                let sock_path = ipc::socket_path();
+                match ipc::send_command(&sock_path, &cmd) {
+                    Ok(ipc::IpcSendResult::Sent(resp)) => {
+                        if resp.ok {
+                            std::process::exit(0);
+                        } else {
+                            eprintln!(
+                                "[snipmath] {}",
+                                resp.error.unwrap_or_else(|| "Command failed".to_string())
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                    Ok(ipc::IpcSendResult::NotRunning) => (cmd, sock_path),
+                    Err(err) => {
+                        eprintln!("[snipmath] IPC error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    let ipc_bound = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let ipc_bound_for_setup = ipc_bound.clone();
+    #[cfg(target_os = "linux")]
+    let ipc_socket_for_setup = linux_socket_path.clone();
+    #[cfg(target_os = "linux")]
+    let ipc_socket_for_exit = linux_socket_path;
+
     let engine = Arc::new(EngineManager::new());
     let engine_for_exit = engine.clone();
     let engine_for_watchdog = engine.clone();
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_clipboard_manager::init());
+
+    let builder = if !is_wayland_linux() {
+        builder.plugin(tauri_plugin_global_shortcut::Builder::new().build())
+    } else {
+        builder
+    };
+
+    #[cfg(target_os = "linux")]
+    let builder = builder.manage(NotificationReplaceId(AtomicU32::new(0)));
+
+    let app = builder
         .manage(engine)
         .manage(InstallerCancel(Arc::new(AtomicBool::new(false))))
         .manage(PendingOverlayState(TokioMutex::new(None)))
+        .manage(OverlayRestoreMain(AtomicBool::new(false)))
         .manage(PendingHudState(TokioMutex::new(None)))
+        .manage(CaptureSessionState::new())
         .invoke_handler(tauri::generate_handler![
+            get_platform_info,
             get_settings,
             get_hardware_profile,
             get_model_presets,
@@ -722,8 +1316,43 @@ pub fn run() {
             if let Some(win) = handle.get_webview_window("main") {
                 let _ = win.set_always_on_top(settings.always_on_top);
             }
-            if let Err(err) = register_all_shortcuts(&handle, &settings) {
-                eprintln!("[snipmath] Shortcut warning: {err}");
+            if !is_wayland_linux() {
+                if let Err(err) = register_all_shortcuts(&handle, &settings) {
+                    eprintln!("[snipmath] Shortcut warning: {err}");
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                let sock_path = ipc_socket_for_setup.clone();
+                match tauri::async_runtime::block_on(async { ipc::bind_listener(&sock_path) }) {
+                    Ok(listener) => {
+                        ipc_bound_for_setup.store(true, Ordering::Release);
+                        let ipc_handle = handle.clone();
+                        tauri::async_runtime::spawn(ipc::serve_listener(listener, move |cmd| {
+                            dispatch_ipc_command(&ipc_handle, cmd);
+                            ipc::IpcResponse::ok()
+                        }));
+                    }
+                    Err(err) => {
+                        eprintln!("[snipmath] IPC listener warning: {err}");
+                    }
+                }
+
+                match linux_startup_cmd {
+                    ipc::IpcCommand::Show | ipc::IpcCommand::Toggle => {}
+                    ipc::IpcCommand::Snip { mode } => {
+                        if capture::is_wayland() {
+                            if let Some(win) = handle.get_webview_window("main") {
+                                let _ = win.hide();
+                            }
+                        }
+                        dispatch_ipc_command(&handle, ipc::IpcCommand::Snip { mode });
+                    }
+                    ipc::IpcCommand::Ocr { path } => {
+                        dispatch_ipc_command(&handle, ipc::IpcCommand::Ocr { path });
+                    }
+                }
             }
 
             let prewarm_handle = handle.clone();
@@ -751,7 +1380,59 @@ pub fn run() {
 
     app.run(move |app_handle, event| {
         if let RunEvent::Exit = event {
+            #[cfg(target_os = "linux")]
+            if ipc_bound.swap(false, Ordering::AcqRel) {
+                ipc::cleanup_socket(&ipc_socket_for_exit);
+            }
             tauri::async_runtime::block_on(engine_for_exit.stop(app_handle));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_session_preempts_old_generation_without_clobbering_new_on_drop() {
+        let state = CaptureSessionState::new();
+
+        let lease1 = state.begin_capture().expect("first capture starts");
+        assert_eq!(lease1.generation(), 1);
+        assert!(!lease1.is_cancelled());
+        assert!(lease1.is_current());
+        assert_eq!(state.active_snapshot(), Some((1, CapturePhase::Capturing)));
+
+        // Starting a second capture while first is still Capturing cancels lease1 and starts gen 2.
+        let lease2 = state.begin_capture().expect("second capture preempts first");
+        assert_eq!(lease2.generation(), 2);
+        assert!(lease1.is_cancelled());
+        assert!(!lease1.is_current());
+        assert!(!lease2.is_cancelled());
+        assert!(lease2.is_current());
+        assert_eq!(state.active_snapshot(), Some((2, CapturePhase::Capturing)));
+
+        // Preempted lease1 cannot enter Processing.
+        assert!(!lease1.enter_processing());
+        assert_eq!(state.active_snapshot(), Some((2, CapturePhase::Capturing)));
+
+        // Dropping/releasing lease1 must NOT clear lease2's active state.
+        assert!(!lease1.release());
+        assert_eq!(state.active_snapshot(), Some((2, CapturePhase::Capturing)));
+        assert!(lease2.is_current());
+
+        // Transitioning lease2 to Processing blocks overlapping captures.
+        assert!(lease2.enter_processing());
+        assert_eq!(state.active_snapshot(), Some((2, CapturePhase::Processing)));
+        assert!(state.begin_capture().is_none());
+
+        // Dropping lease2 clears active state and allows a new capture.
+        drop(lease2);
+        assert_eq!(state.active_snapshot(), None);
+
+        let lease3 = state.begin_capture().expect("third capture starts after idle");
+        assert_eq!(lease3.generation(), 3);
+        assert!(lease3.release());
+        assert_eq!(state.active_snapshot(), None);
+    }
 }

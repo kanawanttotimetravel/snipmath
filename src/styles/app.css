@@ -1280,3 +1280,51 @@ html.hud-mode #root {
   justify-content: space-between;
   gap: 10px;
 }
+
+.wayland-hotkeys-note {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wayland-cmd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.wayland-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wayland-cmd-label {
+  font-size: 11px;
+  color: var(--ink-2);
+}
+
+.wayland-cmd-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wayland-cmd-code {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--ink-1);
+  background: var(--wash);
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+
+.wayland-copy-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}

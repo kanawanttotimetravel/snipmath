@@ -20,9 +20,11 @@ import type {
   HistoryItem,
   InstallProgressEvent,
   ModelPreset,
+  PlatformInfo,
   RegionOverlayPayload,
   RuntimeInstallInfo,
   SnipResultPayload,
+  SnipStatePayload,
 } from "./types";
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -68,7 +70,8 @@ export function App() {
   const [latex, setLatex] = useState("");
   const [imageB64, setImageB64] = useState<string | null>(null);
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [ocrBusy, setOcrBusy] = useState(false);
+  const [capturing, setCapturing] = useState(false);
 
   const [status, setStatus] = useState<EngineStatus>({
     running: false,
@@ -79,6 +82,7 @@ export function App() {
   });
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeInstallInfo | null>(null);
   const [hardware, setHardware] = useState<HardwareProfile | null>(null);
+  const [platformInfo, setPlatformInfo] = useState<PlatformInfo | null>(null);
   const [presets, setPresets] = useState<ModelPreset[]>([]);
   const [installing, setInstalling] = useState(false);
   const [installProgress, setInstallProgress] =
@@ -93,10 +97,18 @@ export function App() {
   const hudTimer = useRef<number | null>(null);
   const editSaveTimer = useRef<number | null>(null);
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+  const isWaylandRef = useRef<boolean>(false);
+  const snipRequestSeqRef = useRef<number>(0);
+  const backendGenRef = useRef<number>(0);
+  const backendPhaseRef = useRef<"idle" | "capturing" | "processing">("idle");
 
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    isWaylandRef.current = platformInfo?.is_wayland ?? false;
+  }, [platformInfo]);
 
   const showHud = useCallback((text: string, isError = false) => {
     setHud({ text, isError });
@@ -105,15 +117,23 @@ export function App() {
   }, []);
 
   const refreshState = useCallback(async () => {
-    const [loadedSettings, loadedHistory, engStatus, rtInfo, hw, modelList] =
-      await Promise.all([
-        invoke<AppSettings>("get_settings"),
-        invoke<HistoryItem[]>("get_history"),
-        invoke<EngineStatus>("get_engine_status"),
-        invoke<RuntimeInstallInfo>("get_runtime_info"),
-        invoke<HardwareProfile>("get_hardware_profile"),
-        invoke<ModelPreset[]>("get_model_presets"),
-      ]);
+    const [
+      loadedSettings,
+      loadedHistory,
+      engStatus,
+      rtInfo,
+      hw,
+      modelList,
+      platInfo,
+    ] = await Promise.all([
+      invoke<AppSettings>("get_settings"),
+      invoke<HistoryItem[]>("get_history"),
+      invoke<EngineStatus>("get_engine_status"),
+      invoke<RuntimeInstallInfo>("get_runtime_info"),
+      invoke<HardwareProfile>("get_hardware_profile"),
+      invoke<ModelPreset[]>("get_model_presets"),
+      invoke<PlatformInfo>("get_platform_info"),
+    ]);
     setSettings(loadedSettings);
     setMode(loadedSettings.default_mode);
     setHistory(loadedHistory);
@@ -121,6 +141,7 @@ export function App() {
     setRuntimeInfo(rtInfo);
     setHardware(hw);
     setPresets(modelList);
+    setPlatformInfo(platInfo);
   }, []);
 
   useEffect(() => {
@@ -167,9 +188,10 @@ export function App() {
       if (auto_copied) {
         showHud(`Copied · ${item.elapsed_ms}ms`);
       }
-      // If floating HUD toast is disabled, still play the chime directly from main window
+      // If floating HUD toast is disabled (or on Wayland where desktop notifications replace HUD),
+      // play the chime directly from the main window.
       const cur = settingsRef.current;
-      if (!cur.show_hud_toast && cur.play_sound) {
+      if ((!cur.show_hud_toast || isWaylandRef.current) && cur.play_sound) {
         playOcrSuccessChime();
       }
       void invoke<EngineStatus>("get_engine_status").then(setStatus);
@@ -177,6 +199,25 @@ export function App() {
 
     void listen<string>("snip-error", (ev) => {
       showHud(ev.payload, true);
+    }).then((fn) => unlistenFns.push(fn));
+
+    void listen<SnipStatePayload>("snip-state-changed", (ev) => {
+      const { phase, generation } = ev.payload;
+      if (generation < backendGenRef.current) {
+        return;
+      }
+      backendGenRef.current = generation;
+      backendPhaseRef.current = phase;
+      if (phase === "capturing") {
+        setCapturing(true);
+        setOcrBusy(false);
+      } else if (phase === "processing") {
+        setCapturing(false);
+        setOcrBusy(true);
+      } else {
+        setCapturing(false);
+        setOcrBusy(false);
+      }
     }).then((fn) => unlistenFns.push(fn));
 
     void listen<InstallProgressEvent>("install-progress", (ev) => {
@@ -198,7 +239,7 @@ export function App() {
 
   const handleOcrDataUrl = useCallback(
     async (dataUrl: string) => {
-      setBusy(true);
+      setOcrBusy(true);
       try {
         await invoke<SnipResultPayload>("ocr_image_base64", {
           imageB64: dataUrl,
@@ -207,19 +248,19 @@ export function App() {
       } catch (err) {
         showHud(String(err), true);
       } finally {
-        setBusy(false);
+        setOcrBusy(false);
       }
     },
     [mode, showHud]
   );
 
   const handleRescan = useCallback(() => {
-    if (!imageB64 || busy) return;
+    if (!imageB64 || ocrBusy) return;
     const dataUrl = imageB64.startsWith("data:")
       ? imageB64
       : `data:image/png;base64,${imageB64}`;
     void handleOcrDataUrl(dataUrl);
-  }, [busy, handleOcrDataUrl, imageB64]);
+  }, [ocrBusy, handleOcrDataUrl, imageB64]);
 
   const handleSelectHistory = useCallback((item: HistoryItem) => {
     setSelectedId(item.id);
@@ -401,13 +442,23 @@ export function App() {
   ]);
 
   const handleSnip = async () => {
-    setBusy(true);
+    if (ocrBusy) return;
+    const reqSeq = ++snipRequestSeqRef.current;
+    setCapturing(true);
     try {
       await invoke<SnipResultPayload | null>("trigger_snip", { mode });
     } catch (err) {
-      showHud(String(err), true);
+      if (snipRequestSeqRef.current === reqSeq) {
+        showHud(String(err), true);
+      }
     } finally {
-      setBusy(false);
+      if (
+        snipRequestSeqRef.current === reqSeq &&
+        backendPhaseRef.current === "idle"
+      ) {
+        setCapturing(false);
+        setOcrBusy(false);
+      }
     }
   };
 
@@ -482,13 +533,15 @@ export function App() {
 
   const activePreset =
     presets.find((p) => p.id === settings.model_id) ?? presets[0];
-  const hudVisible = busy || Boolean(hud);
+  const hudVisible = ocrBusy || capturing || Boolean(hud);
 
   return (
     <div className="app-shell" style={{ opacity: settings.window_opacity }}>
       <div className={`hud-strip ${hudVisible ? "visible" : ""}`}>
-        {busy ? (
+        {ocrBusy ? (
           <span>Scanning…</span>
+        ) : capturing ? (
+          <span>Select region…</span>
         ) : hud?.isError ? (
           <>
             <AlertCircle size={12} color="var(--red)" />
@@ -510,7 +563,7 @@ export function App() {
             ? { ...status, installed: true, running: true }
             : status
         }
-        busy={busy}
+        busy={ocrBusy}
         shortcut={settings.shortcut}
         theme={settings.theme}
         alwaysOnTop={settings.always_on_top}
@@ -552,7 +605,7 @@ export function App() {
           latex={latex}
           imageB64={imageB64}
           elapsedMs={elapsedMs}
-          busy={busy}
+          busy={ocrBusy}
           justScanned={justScanned}
           runtimeInfo={
             settings.use_custom_endpoint && runtimeInfo
@@ -609,6 +662,7 @@ export function App() {
           runtimeInfo={runtimeInfo}
           hardware={hardware}
           presets={presets}
+          isWayland={platformInfo?.is_wayland ?? false}
           installing={installing}
           installProgress={installProgress}
           onClose={() => setSettingsOpen(false)}
@@ -642,7 +696,7 @@ export function App() {
           onConfirm={(rect) => {
             const payload = cropperPayload;
             setCropperPayload(null);
-            setBusy(true);
+            setOcrBusy(true);
             void invoke<SnipResultPayload>("crop_and_ocr", {
               snapshotB64: payload.snapshot.image_b64,
               x: rect.x,
@@ -652,7 +706,7 @@ export function App() {
               mode: payload.mode ?? mode,
             })
               .catch((e) => showHud(String(e), true))
-              .finally(() => setBusy(false));
+              .finally(() => setOcrBusy(false));
           }}
         />
       )}

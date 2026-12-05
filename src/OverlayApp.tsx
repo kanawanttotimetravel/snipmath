@@ -25,9 +25,9 @@ export function OverlayApp() {
   return (
     <RegionCropper
       snapshot={payload.snapshot}
-      onCancel={() => void invoke("close_overlay")}
+      onCancel={() => void invoke("close_overlay", { cancelled: true })}
       onConfirm={(rect) => {
-        void invoke("close_overlay").then(() =>
+        void invoke("close_overlay", { cancelled: false }).then(() =>
           invoke("crop_and_ocr", {
             snapshotB64: payload.snapshot.image_b64,
             x: rect.x,

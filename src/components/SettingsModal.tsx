@@ -1,4 +1,6 @@
-import { Check, Download, RotateCcw, X } from "lucide-react";
+import { useState } from "react";
+import { writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { Check, Copy, Download, RotateCcw, X } from "lucide-react";
 import { COPY_FORMAT_OPTIONS } from "../lib/formats";
 import { isMacOs } from "../lib/shortcuts";
 import { ShortcutRecorder } from "./ShortcutRecorder";
@@ -19,6 +21,7 @@ interface SettingsModalProps {
   runtimeInfo: RuntimeInstallInfo | null;
   hardware: HardwareProfile | null;
   presets: ModelPreset[];
+  isWayland?: boolean;
   installing: boolean;
   installProgress: InstallProgressEvent | null;
   onClose: () => void;
@@ -39,12 +42,19 @@ const DEFAULT_IN_APP: InAppShortcuts = {
   copy_and_hide: "Mod+Enter",
 };
 
+const WAYLAND_COMMANDS = [
+  { label: "Snip screen", command: "snipmath --snip" },
+  { label: "Snip LaTeX only", command: "snipmath --snip-formula" },
+  { label: "Toggle window", command: "snipmath --toggle" },
+] as const;
+
 export function SettingsModal({
   settings,
   status,
   runtimeInfo,
   hardware,
   presets,
+  isWayland = false,
   installing,
   installProgress,
   onClose,
@@ -55,6 +65,20 @@ export function SettingsModal({
   onStopEngine,
   onRemoveRuntime,
 }: SettingsModalProps) {
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+
+  const handleCopyCommand = async (cmd: string) => {
+    try {
+      await writeText(cmd);
+    } catch {
+      await navigator.clipboard?.writeText(cmd);
+    }
+    setCopiedCmd(cmd);
+    window.setTimeout(() => {
+      setCopiedCmd((cur) => (cur === cmd ? null : cur));
+    }, 1500);
+  };
+
   const update = <K extends keyof AppSettings>(key: K, val: AppSettings[K]) => {
     onSave({ ...settings, [key]: val });
   };
@@ -312,32 +336,79 @@ export function SettingsModal({
             </button>
           </div>
           <div className="settings-card-group">
-            <div className="settings-row">
-              <div className="settings-row-title">Snip screen</div>
-              <ShortcutRecorder
-                value={settings.shortcut}
-                isGlobal
-                onChange={(v) => update("shortcut", v)}
-              />
-            </div>
-            <div className="settings-row">
-              <div className="settings-row-title">Snip LaTeX only</div>
-              <ShortcutRecorder
-                value={settings.shortcut_formula}
-                isGlobal
-                allowClear
-                onChange={(v) => update("shortcut_formula", v)}
-              />
-            </div>
-            <div className="settings-row">
-              <div className="settings-row-title">Toggle window</div>
-              <ShortcutRecorder
-                value={settings.shortcut_toggle_window}
-                isGlobal
-                allowClear
-                onChange={(v) => update("shortcut_toggle_window", v)}
-              />
-            </div>
+            {isWayland ? (
+              <div className="wayland-hotkeys-note">
+                <div className="settings-row-title">
+                  Wayland global shortcuts
+                </div>
+                <div className="settings-row-sub">
+                  Wayland compositors manage global hotkeys in your WM/DE
+                  config. Bind these CLI commands directly:
+                </div>
+                <div className="wayland-cmd-list">
+                  {WAYLAND_COMMANDS.map((item) => {
+                    const isCopied = copiedCmd === item.command;
+                    return (
+                      <div key={item.command} className="wayland-cmd-row">
+                        <span className="wayland-cmd-label">{item.label}</span>
+                        <div className="wayland-cmd-actions">
+                          <code className="wayland-cmd-code">
+                            {item.command}
+                          </code>
+                          <button
+                            type="button"
+                            className="wash-pill wayland-copy-btn"
+                            onClick={() => void handleCopyCommand(item.command)}
+                            title={`Copy "${item.command}"`}
+                          >
+                            {isCopied ? (
+                              <>
+                                <Check size={11} color="var(--green)" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy size={11} />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="settings-row">
+                  <div className="settings-row-title">Snip screen</div>
+                  <ShortcutRecorder
+                    value={settings.shortcut}
+                    isGlobal
+                    onChange={(v) => update("shortcut", v)}
+                  />
+                </div>
+                <div className="settings-row">
+                  <div className="settings-row-title">Snip LaTeX only</div>
+                  <ShortcutRecorder
+                    value={settings.shortcut_formula}
+                    isGlobal
+                    allowClear
+                    onChange={(v) => update("shortcut_formula", v)}
+                  />
+                </div>
+                <div className="settings-row">
+                  <div className="settings-row-title">Toggle window</div>
+                  <ShortcutRecorder
+                    value={settings.shortcut_toggle_window}
+                    isGlobal
+                    allowClear
+                    onChange={(v) => update("shortcut_toggle_window", v)}
+                  />
+                </div>
+              </>
+            )}
             <div className="settings-row">
               <div className="settings-row-title">Command palette</div>
               <ShortcutRecorder
@@ -389,7 +460,9 @@ export function SettingsModal({
               <div>
                 <div className="settings-row-title">Floating HUD notification</div>
                 <div className="settings-row-sub">
-                  Top-center pill feedback on macOS, Windows & Linux.
+                  {isWayland
+                    ? "Desktop notifications via freedesktop.org on Wayland."
+                    : "Top-center pill feedback on macOS, Windows & Linux."}
                 </div>
               </div>
               <label className="apple-switch">
